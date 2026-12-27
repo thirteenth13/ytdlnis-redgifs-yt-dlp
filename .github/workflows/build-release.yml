@@ -2,6 +2,7 @@ name: Build patched yt-dlp
 
 on:
   workflow_dispatch:
+  pull_request:
   schedule:
     - cron: "17 4 * * *"
 
@@ -9,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: patched-yt-dlp
+  group: patched-yt-dlp-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,50 +25,22 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/yt-dlp/yt-dlp.git upstream
 
-      - name: Apply RedGifs, TikTok and OnlyFans patches
+      - name: Apply RedGifs, TikTok, Image format, and OnlyFans patches
         working-directory: upstream
         run: |
           python ../patch_redgifs.py
           python ../patch_tiktok.py
-          python ../patch_tiktok_retry.py
-          python ../patch_tiktok_feed_fallback.py
-          python ../patch_tiktok_auth_cookies.py
-          python ../patch_tiktok_user_auth.py
           python ../patch_image_default_format.py
+          python ../patch_onlyfans.py
           python -m py_compile yt_dlp/extractor/redgifs.py
           python -m py_compile yt_dlp/extractor/tiktok.py
           python -m py_compile yt_dlp/extractor/onlyfans.py
           python -m py_compile yt_dlp/YoutubeDL.py
-          grep -n -A5 -B2 "musical_ly/35.1.3/2023501030/1233" yt_dlp/extractor/tiktok.py
-          grep -n -A12 -B2 "_parse_aweme_slideshow_app" yt_dlp/extractor/tiktok.py
-          grep -n -A5 -B2 "retrying TikTok app API with a fresh device session" yt_dlp/extractor/tiktok.py
-          grep -n -A8 -B2 "trying TikTok user-feed fallback" yt_dlp/extractor/tiktok.py
-          grep -n -A10 -B2 "Preferring authenticated TikTok web path before app API" yt_dlp/extractor/tiktok.py
-          grep -n -A8 -B2 "Using Chrome impersonation for authenticated TikTok user profile request" yt_dlp/extractor/tiktok.py
-          grep -n -A8 -B2 "Using Chrome impersonation for authenticated TikTok user feed requests" yt_dlp/extractor/tiktok.py
-          grep -n -A6 -B2 "for image_format_id in ('tiktok_image', 'onlyfans_image')" yt_dlp/YoutubeDL.py
-          grep -n -A6 -B2 "class OnlyFans" yt_dlp/extractor/onlyfans.py
 
-      - name: Verify image default selector
+      - name: Run patch unit tests against patched source tree
         working-directory: upstream
         run: |
-          python - <<'PY'
-          from yt_dlp import YoutubeDL
-          ydl = YoutubeDL({'quiet': True})
-          for format_id in ('tiktok_image', 'onlyfans_image'):
-              info = {'formats': [{
-                  'format_id': format_id,
-                  'url': 'https://example.invalid/image.jpg',
-                  'ext': 'jpeg',
-                  'vcodec': 'none',
-                  'acodec': 'none',
-              }]}
-              got = ydl._default_format_spec(info)
-              assert got == format_id, (format_id, got)
-              selected = ydl._select_formats(info['formats'], ydl.build_format_selector(got))
-              assert len(selected) == 1 and selected[0]['format_id'] == format_id, selected
-              print('Exact image-format selector smoke test: OK ->', got)
-          PY
+          PYTHONPATH=. python -m unittest discover -s ../tests -v
 
       - name: Set build version and origin
         id: version
@@ -86,29 +59,34 @@ jobs:
           chmod +x yt-dlp
           ./yt-dlp --version
 
-      - name: Verify built executable contains custom patches
+      - name: Verify built zipapp contains patches and passes unit tests
         working-directory: upstream
         run: |
           ./yt-dlp --help >/dev/null
           python - <<'PY'
           import zipfile
           z = zipfile.ZipFile('yt-dlp')
-          data = z.read('yt_dlp/YoutubeDL.py').decode('utf-8')
-          assert "'tiktok_image', 'onlyfans_image'" in data
+          ydl = z.read('yt_dlp/YoutubeDL.py').decode('utf-8')
+          assert "'tiktok_image', 'onlyfans_image'" in ydl
+          redgifs = z.read('yt_dlp/extractor/redgifs.py').decode('utf-8')
+          assert 'def _sleep_for_429(' in redgifs
+          assert '(?:www|v3)' in redgifs
           tiktok = z.read('yt_dlp/extractor/tiktok.py').decode('utf-8')
+          assert '(?P<post_type>video|photo)' in tiktok
           assert "'format_id': 'tiktok_image'" in tiktok
-          assert 'trying TikTok user-feed fallback' in tiktok
-          assert 'Preferring authenticated TikTok web path before app API' in tiktok
-          assert 'authenticated web path failed, trying TikTok app API' in tiktok
-          assert 'Using Chrome impersonation for authenticated TikTok user profile request' in tiktok
-          assert 'Using Chrome impersonation for authenticated TikTok user feed requests' in tiktok
+          assert 'def _parse_aweme_slideshow_app(' in tiktok
+          assert 'def _parse_aweme_slideshow_web(' in tiktok
+          assert 'def _extract_aweme_from_user_feed(' in tiktok
           onlyfans = z.read('yt_dlp/extractor/onlyfans.py').decode('utf-8')
-          assert 'OnlyFans' in onlyfans
-          assert 'onlyfans_image' in onlyfans
-          print('Built yt-dlp contains TikTok, RedGifs and OnlyFans custom patches: OK')
+          assert 'class OnlyFansPostIE' in onlyfans
+          assert 'class OnlyFansUserIE' in onlyfans
+          assert 'tailMarker' in onlyfans
+          print('Built yt-dlp zipapp contains RedGifs, TikTok, Image, and OnlyFans patches: OK')
           PY
+          PYTHONPATH=./yt-dlp python -m unittest discover -s ../tests -v
 
       - name: Create updater metadata
+        if: github.event_name != 'pull_request'
         working-directory: upstream
         shell: bash
         run: |
@@ -117,59 +95,8 @@ jobs:
             https://github.com/yt-dlp/yt-dlp/releases/latest/download/_update_spec \
             -o _update_spec
 
-      - name: Smoke-test RedGifs patch
-        working-directory: upstream
-        shell: bash
-        run: |
-          python - <<'PY'
-          from yt_dlp.extractor.redgifs import RedGifsBaseIE
-          sample = {
-              'id': 'CloudyIgnorantGhostShrimp',
-              'height': 720,
-              'width': 1280,
-              'urls': {
-                  'hd': 'https://example.invalid/video.mp4',
-                  'poster': 'https://example.invalid/poster.jpg',
-              },
-              'tags': ['test'],
-          }
-          ie = object.__new__(RedGifsBaseIE)
-          info = ie._parse_gif_data(sample)
-          assert info['thumbnail'] == 'https://example.invalid/poster.jpg', info
-          print('RedGifs thumbnail smoke test: OK')
-          PY
-
-      - name: Smoke-test TikTok slideshow parser
-        working-directory: upstream
-        shell: bash
-        run: |
-          python - <<'PY'
-          from yt_dlp.extractor.tiktok import TikTokBaseIE
-          sample = {
-              'aweme_id': '123456789',
-              'desc': 'test slideshow',
-              'image_post_info': {
-                  'images': [
-                      {'display_image': {'url_list': ['https://example.invalid/1.jpg']}},
-                      {'download_url': {'url_list': ['https://example.invalid/2.webp']}},
-                  ],
-              },
-          }
-          ie = object.__new__(TikTokBaseIE)
-          result = ie._parse_aweme_slideshow_app(sample)
-          assert result['_type'] == 'playlist', result
-          entries = list(result['entries'])
-          assert len(entries) == 2, entries
-          assert entries[0]['formats'][0]['url'].endswith('/1.jpg'), entries
-          assert entries[1]['formats'][0]['url'].endswith('/2.webp'), entries
-          assert entries[0]['formats'][0]['format_id'] == 'tiktok_image', entries
-          assert entries[1]['formats'][0]['format_id'] == 'tiktok_image', entries
-          assert entries[0]['formats'][0]['vcodec'] == 'none', entries
-          assert entries[1]['formats'][0]['vcodec'] == 'none', entries
-          print('TikTok slideshow smoke test: OK')
-          PY
-
       - name: Create release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -182,7 +109,7 @@ jobs:
             _update_spec \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Patched yt-dlp ${VERSION}" \
-            --notes "yt-dlp master with RedGifs thumbnail support, TikTok video/slideshow/private-profile patches, and experimental authenticated OnlyFans non-DRM media support." \
+            --notes "yt-dlp master with RedGifs thumbnails/v3/429 backoff, TikTok video/photo-slideshow/private-profile patches, image format selector support, and experimental authenticated OnlyFans non-DRM media support." \
             --latest
 
           # Keep all previous releases/tags.

@@ -2,36 +2,111 @@
 from pathlib import Path
 import sys
 
-path = Path("yt_dlp/extractor/tiktok.py")
-text = path.read_text(encoding="utf-8")
+path = Path('yt_dlp/extractor/tiktok.py')
+text = path.read_text(encoding='utf-8')
 
-old_default = '''        default = [''] if self._KNOWN_DEVICE_ID else []
-        return self._configuration_arg('app_info', default, ie_key=TikTokIE)
-'''
-new_default = '''        default = [''] if self._KNOWN_DEVICE_ID else [
-            '/musical_ly/35.1.3/2023501030/1233',
-        ]
-        return self._configuration_arg('app_info', default, ie_key=TikTokIE)
-'''
 
-if "musical_ly/35.1.3/2023501030/1233" not in text:
-    if old_default not in text:
-        print("ERROR: Could not locate _KNOWN_APP_INFO default block", file=sys.stderr)
-        sys.exit(2)
-    text = text.replace(old_default, new_default, 1)
+def replace_once(content, old, new, label, code):
+    if old not in content:
+        print(f'ERROR: Could not locate {label}', file=sys.stderr)
+        sys.exit(code)
+    return content.replace(old, new, 1)
 
-helper_marker = "    def _solve_challenge_and_set_cookies(self, webpage):\n"
-helper = '''    def _parse_aweme_slideshow_app(self, aweme_detail):
-        aweme_id = aweme_detail.get('aweme_id')
+
+# 1. Shared helpers on TikTokBaseIE:
+#    - persistent secUid cache
+#    - auth cookie / custom User-Agent aware impersonation (yt-dlp#18045)
+#    - slideshow image URL selection & extension normalization (.image -> jpg, prefer jpeg/jpg/png/webp over heic)
+#    - app & web slideshow parsers preserving full author/timestamp metadata + secUid caching
+helper_marker = '    def _solve_challenge_and_set_cookies(self, webpage):\n'
+base_helpers = '''    _FALLBACK_APP_INFO = ['/musical_ly/35.1.3/2023501030/1233']
+    _IMAGE_EXT_RANKS = {
+        'jpeg': 0,
+        'jpg': 0,
+        'png': 0,
+        'webp': 0,
+        'avif': 1,
+        'heic': 2,
+        'heif': 2,
+    }
+
+    def _cache_sec_uid(self, user_name, sec_uid):
+        downloader = getattr(self, '_downloader', None)
+        if not downloader or not getattr(downloader, 'cache', None):
+            return
+        if user_name and isinstance(sec_uid, str) and sec_uid.startswith('MS4wLjABAAAA'):
+            downloader.cache.store('tiktok-secuid', user_name, sec_uid)
+            self.write_debug(f'Cached TikTok secUid for @{user_name}')
+
+    def _has_auth_cookies(self):
+        cookie_names = set(self._get_cookies('https://www.tiktok.com/'))
+        return bool(cookie_names & {'sessionid', 'sessionid_ss', 'sid_tt'})
+
+    def _has_custom_user_agent(self):
+        headers = self.get_param('http_headers') or {}
+        return any(k.lower() == 'user-agent' and v for k, v in headers.items())
+
+    def _auth_impersonate_arg(self, default=True):
+        # TikTok cookies require the matching browser User-Agent (yt-dlp#18045).
+        # Never force browser impersonation to clobber an explicit User-Agent.
+        if self._has_custom_user_agent():
+            self.write_debug('Respecting custom User-Agent; disabling forced TikTok impersonation')
+            return None
+        if self._has_auth_cookies():
+            return True
+        return default
+
+    def _pick_slideshow_image_url_and_ext(self, candidates):
+        best = None
+        for idx, raw_url in enumerate(candidates):
+            if not raw_url:
+                continue
+            url = self._proto_relative_url(raw_url)
+            raw_ext = determine_ext(url, default_ext='').lower()
+            rank = self._IMAGE_EXT_RANKS.get(raw_ext, 3)
+            normalized_ext = raw_ext if raw_ext in self._IMAGE_EXT_RANKS else 'jpg'
+            candidate = (rank, idx, url, normalized_ext)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+                if rank == 0:
+                    break
+        if best is None:
+            return None, 'jpg'
+        return best[2], best[3]
+
+    def _parse_aweme_slideshow_app(self, aweme_detail):
+        aweme_id = str_or_none(aweme_detail.get('aweme_id'))
         image_post = aweme_detail.get('image_post_info') or {}
         images = image_post.get('images') or image_post.get('image_list') or aweme_detail.get('images') or []
         if not isinstance(images, list) or not images:
             return None
 
-        entries = []
-        description = aweme_detail.get('desc') or 'TikTok slideshow'
+        author_info = traverse_obj(aweme_detail, ('author', {
+            'uploader': ('unique_id', {str}),
+            'uploader_id': ('uid', {str_or_none}),
+            'channel': ('nickname', {str}),
+            'channel_id': ('sec_uid', {str}),
+        })) or {}
+        self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))
 
-        def first_image_url(image):
+        description = aweme_detail.get('desc') or 'TikTok slideshow'
+        timestamp = int_or_none(aweme_detail.get('create_time'))
+        uploader = author_info.get('uploader')
+        webpage_url = f'https://www.tiktok.com/@{uploader or "_"}/photo/{aweme_id}' if aweme_id else None
+        common_meta = filter_dict({
+            **author_info,
+            'channel_url': format_field(author_info, 'channel_id', self._UPLOADER_URL_FORMAT, default=None),
+            'uploader_url': format_field(
+                author_info, ['uploader', 'uploader_id'], self._UPLOADER_URL_FORMAT, default=None),
+            'timestamp': timestamp,
+            'description': description,
+            'webpage_url': webpage_url,
+        })
+
+        entries = []
+        for index, image in enumerate(images, 1):
+            if not isinstance(image, dict):
+                continue
             candidates = (
                 traverse_obj(image, ('download_url', 'url_list', ..., {url_or_none}))
                 + traverse_obj(image, ('download_addr', 'url_list', ..., {url_or_none}))
@@ -41,23 +116,18 @@ helper = '''    def _parse_aweme_slideshow_app(self, aweme_detail):
                 + traverse_obj(image, ('url_list', ..., {url_or_none}))
                 + traverse_obj(image, ('download_url_list', ..., {url_or_none}))
             )
-            return next((url for url in candidates if url), None)
-
-        for index, image in enumerate(images, 1):
-            if not isinstance(image, dict):
-                continue
-            image_url = first_image_url(image)
+            image_url, ext = self._pick_slideshow_image_url_and_ext(candidates)
             if not image_url:
                 continue
-            ext = determine_ext(image_url, default_ext='jpg')
             entries.append({
+                **common_meta,
                 'id': f'{aweme_id}_{index:02d}',
                 'title': f'{truncate_string(description, left=64)} [{index:02d}]',
                 'formats': [{
-                    'format_id': '0',
+                    'format_id': 'tiktok_image',
                     'url': image_url,
                     'ext': ext,
-                    'vcodec': 'images',
+                    'vcodec': 'none',
                     'acodec': 'none',
                     'http_headers': {'Referer': self._WEBPAGE_HOST},
                 }],
@@ -66,37 +136,13 @@ helper = '''    def _parse_aweme_slideshow_app(self, aweme_detail):
 
         if not entries:
             return None
-        return self.playlist_result(entries, playlist_id=aweme_id, playlist_title=truncate_string(description, left=72))
+        return self.playlist_result(
+            entries, playlist_id=aweme_id,
+            playlist_title=truncate_string(description, left=72),
+            playlist_description=description,
+            **{k: v for k, v in common_meta.items() if k != 'description'})
 
-'''
-
-if "_parse_aweme_slideshow_app" not in text:
-    if helper_marker not in text:
-        print("ERROR: Could not locate slideshow helper insertion marker", file=sys.stderr)
-        sys.exit(3)
-    text = text.replace(helper_marker, helper + helper_marker, 1)
-
-old_extract = '''        if not aweme_detail:
-            raise ExtractorError('Unable to extract aweme detail info', video_id=aweme_id)
-        return self._parse_aweme_video_app(aweme_detail)
-'''
-new_extract = '''        if not aweme_detail:
-            raise ExtractorError('Unable to extract aweme detail info', video_id=aweme_id)
-
-        slideshow = self._parse_aweme_slideshow_app(aweme_detail)
-        if slideshow:
-            return slideshow
-        return self._parse_aweme_video_app(aweme_detail)
-'''
-
-if "slideshow = self._parse_aweme_slideshow_app(aweme_detail)" not in text:
-    if old_extract not in text:
-        print("ERROR: Could not locate _extract_aweme_app return block", file=sys.stderr)
-        sys.exit(4)
-    text = text.replace(old_extract, new_extract, 1)
-
-web_parser_marker = "    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):\n"
-web_helper = '''    def _parse_aweme_slideshow_web(self, aweme_detail, webpage_url, video_id):
+    def _parse_aweme_slideshow_web(self, aweme_detail, webpage_url, video_id):
         image_post = (
             aweme_detail.get('imagePost')
             or aweme_detail.get('imagePostInfo')
@@ -113,10 +159,30 @@ web_helper = '''    def _parse_aweme_slideshow_web(self, aweme_detail, webpage_u
         if not isinstance(images, list) or not images:
             return None
 
-        description = aweme_detail.get('desc') or aweme_detail.get('description') or 'TikTok slideshow'
-        entries = []
+        author_info = traverse_obj(aweme_detail, (('authorInfo', 'author', None), {
+            'channel': ('nickname', {str}),
+            'channel_id': (('authorSecId', 'secUid'), {str}),
+            'uploader': (('uniqueId', 'author'), {str}),
+            'uploader_id': (('authorId', 'uid', 'id'), {str_or_none}),
+        }), get_all=False) or {}
+        self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))
 
-        def first_image_url(image):
+        description = aweme_detail.get('desc') or aweme_detail.get('description') or 'TikTok slideshow'
+        timestamp = int_or_none(aweme_detail.get('createTime') or aweme_detail.get('create_time'))
+        common_meta = filter_dict({
+            **author_info,
+            'channel_url': format_field(author_info, 'channel_id', self._UPLOADER_URL_FORMAT, default=None),
+            'uploader_url': format_field(
+                author_info, ['uploader', 'uploader_id'], self._UPLOADER_URL_FORMAT, default=None),
+            'timestamp': timestamp,
+            'description': description,
+            'webpage_url': webpage_url,
+        })
+
+        entries = []
+        for index, image in enumerate(images, 1):
+            if not isinstance(image, dict):
+                continue
             candidates = (
                 traverse_obj(image, ('downloadUrl', 'urlList', ..., {url_or_none}))
                 + traverse_obj(image, ('downloadURL', 'urlList', ..., {url_or_none}))
@@ -130,24 +196,18 @@ web_helper = '''    def _parse_aweme_slideshow_web(self, aweme_detail, webpage_u
                 + traverse_obj(image, ('urlList', ..., {url_or_none}))
                 + traverse_obj(image, ('url_list', ..., {url_or_none}))
             )
-            return next((url for url in candidates if url), None)
-
-        for index, image in enumerate(images, 1):
-            if not isinstance(image, dict):
-                continue
-            image_url = first_image_url(image)
+            image_url, ext = self._pick_slideshow_image_url_and_ext(candidates)
             if not image_url:
                 continue
-            image_url = self._proto_relative_url(image_url)
-            ext = determine_ext(image_url, default_ext='jpg')
             entries.append({
+                **common_meta,
                 'id': f'{video_id}_{index:02d}',
                 'title': f'{truncate_string(description, left=64)} [{index:02d}]',
                 'formats': [{
-                    'format_id': '0',
+                    'format_id': 'tiktok_image',
                     'url': image_url,
                     'ext': ext,
-                    'vcodec': 'images',
+                    'vcodec': 'none',
                     'acodec': 'none',
                     'http_headers': {'Referer': webpage_url},
                 }],
@@ -158,120 +218,368 @@ web_helper = '''    def _parse_aweme_slideshow_web(self, aweme_detail, webpage_u
             return None
         return self.playlist_result(
             entries, playlist_id=video_id,
-            playlist_title=truncate_string(description, left=72))
+            playlist_title=truncate_string(description, left=72),
+            playlist_description=description,
+            **{k: v for k, v in common_meta.items() if k != 'description'})
 
 '''
 
-if "def _parse_aweme_slideshow_web" not in text:
-    if web_parser_marker not in text:
-        print("ERROR: Could not locate web parser insertion marker", file=sys.stderr)
-        sys.exit(7)
-    text = text.replace(web_parser_marker, web_helper + web_parser_marker, 1)
+if 'def _parse_aweme_slideshow_app(' not in text:
+    text = replace_once(text, helper_marker, base_helpers + helper_marker, 'slideshow helper marker', 2)
 
-old_web_start = '''    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
-        author_info = traverse_obj(aweme_detail, ((\'authorInfo\', \'author\', None), {
+# 2. Hook slideshow parser into _extract_aweme_app.
+old_extract_app = '''        if not aweme_detail:
+            raise ExtractorError('Unable to extract aweme detail info', video_id=aweme_id)
+        return self._parse_aweme_video_app(aweme_detail)
 '''
-new_web_start = '''    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
+new_extract_app = '''        if not aweme_detail:
+            raise ExtractorError('Unable to extract aweme detail info', video_id=aweme_id)
+
+        slideshow = self._parse_aweme_slideshow_app(aweme_detail)
+        if slideshow:
+            return slideshow
+        return self._parse_aweme_video_app(aweme_detail)
+'''
+if 'slideshow = self._parse_aweme_slideshow_app(aweme_detail)' not in text:
+    text = replace_once(text, old_extract_app, new_extract_app, '_extract_aweme_app return block', 3)
+
+# 3. Webpage helper: respect custom User-Agent + retry once on transient HTTP 403.
+old_get_webpage = '''        def get_webpage(note='Downloading webpage'):
+            res = self._download_webpage_handle(
+                url, video_id, note, fatal=fatal, headers=headers, impersonate=True)
+            if res is False:
+                return False
+
+            webpage, urlh = res
+            self.write_debug(f'Webpage size: {len(webpage)} bytes')
+            self.write_debug(f'Impersonation target: {urlh.extensions.get("impersonate")}')
+'''
+new_get_webpage = '''        def get_webpage(note='Downloading webpage'):
+            impersonate = self._auth_impersonate_arg(default=True)
+            res = None
+            for web_attempt in range(2):
+                try:
+                    res = self._download_webpage_handle(
+                        url, video_id, note, fatal=fatal, headers=headers, impersonate=impersonate)
+                    break
+                except ExtractorError as e:
+                    status = getattr(e.cause, 'status', None)
+                    if status != 403 or web_attempt:
+                        raise
+                    self.report_warning(
+                        'TikTok returned HTTP 403; retrying webpage once after a short delay',
+                        video_id=video_id)
+                    time.sleep(random.uniform(2.0, 4.0))
+                    headers.update(self._generate_blockbuster_headers())
+            if res is False:
+                return False
+
+            webpage, urlh = res
+            self.write_debug(f'Webpage size: {len(webpage)} bytes')
+            self.write_debug(f'Impersonation target: {urlh.extensions.get("impersonate")}')
+'''
+if 'TikTok returned HTTP 403; retrying webpage once' not in text:
+    text = replace_once(text, old_get_webpage, new_get_webpage, '_extract_web_data_and_status.get_webpage', 4)
+
+# 4. Cache secUid in _parse_aweme_video_app.
+old_app_author = '''        author_info = traverse_obj(aweme_detail, ('author', {
+            'uploader': ('unique_id', {str}),
+            'uploader_id': ('uid', {str_or_none}),
+            'channel': ('nickname', {str}),
+            'channel_id': ('sec_uid', {str}),
+        }))
+'''
+new_app_author = old_app_author + '''        self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))
+'''
+if "self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))" not in text:
+    text = replace_once(text, old_app_author, new_app_author, '_parse_aweme_video_app author_info', 5)
+
+# 5. Hook slideshow parser and secUid caching into _parse_aweme_video_web.
+old_web_parse = '''    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
+        author_info = traverse_obj(aweme_detail, (('authorInfo', 'author', None), {
+            'channel': ('nickname', {str}),
+            'channel_id': (('authorSecId', 'secUid'), {str}),
+            'uploader': (('uniqueId', 'author'), {str}),
+            'uploader_id': (('authorId', 'uid', 'id'), {str_or_none}),
+        }), get_all=False)
+'''
+new_web_parse = '''    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
         if not extract_flat:
             slideshow = self._parse_aweme_slideshow_web(aweme_detail, webpage_url, video_id)
             if slideshow:
                 return slideshow
 
-        author_info = traverse_obj(aweme_detail, ((\'authorInfo\', \'author\', None), {
+        author_info = traverse_obj(aweme_detail, (('authorInfo', 'author', None), {
+            'channel': ('nickname', {str}),
+            'channel_id': (('authorSecId', 'secUid'), {str}),
+            'uploader': (('uniqueId', 'author'), {str}),
+            'uploader_id': (('authorId', 'uid', 'id'), {str_or_none}),
+        }), get_all=False)
+        self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))
 '''
+if 'slideshow = self._parse_aweme_slideshow_web(aweme_detail, webpage_url, video_id)' not in text:
+    text = replace_once(text, old_web_parse, new_web_parse, '_parse_aweme_video_web start block', 6)
 
-if "slideshow = self._parse_aweme_slideshow_web(aweme_detail, webpage_url, video_id)" not in text:
-    if old_web_start not in text:
-        print("ERROR: Could not locate _parse_aweme_video_web start block", file=sys.stderr)
-        sys.exit(8)
-    text = text.replace(old_web_start, new_web_start, 1)
+# 6. Support /photo/<id> URLs in TikTokIE._VALID_URL (including share/photo and @user/photo).
+old_valid_url = r"    _VALID_URL = r'https?://www\.tiktokv?\.com/(?:embed|(?:share|@(?P<user_id>[\w\.-]+)?)/video)/(?P<id>\d+)'"
+new_valid_url = r"    _VALID_URL = r'https?://www\.tiktokv?\.com/(?:embed|(?:share|@(?P<user_id>[\w\.-]+)?)/(?P<post_type>video|photo))/(?P<id>\d+)'"
+if '(?P<post_type>video|photo)' not in text:
+    text = replace_once(text, old_valid_url, new_valid_url, 'TikTokIE._VALID_URL', 7)
 
-user_marker = "    def _extract_sec_uid_from_embed(self, user_name):\n"
-user_helpers = '''    def _extract_sec_uid_from_web_api(self, user_name):
-        user_data = self._download_json(
-            'https://www.tiktok.com/api/user/detail/', user_name,
-            note='Resolving secondary user ID with TikTok web API',
-            errnote='Unable to resolve secondary user ID with TikTok web API',
-            fatal=False,
-            headers=self._generate_blockbuster_headers(),
-            query={
-                'aid': '1988',
-                'app_name': 'tiktok_web',
-                'device_platform': 'web_pc',
-                'uniqueId': user_name,
-            }) or {}
+# 7. TikTokIE: web-first by default, explicit app_info supported with fresh-device retry,
+#    fallback to app API + user-feed lookup (with cached secUid and createTime cursor) only if web fails.
+old_tiktok_real = '''    def _real_extract(self, url):
+        video_id, user_id = self._match_valid_url(url).group('id', 'user_id')
 
-        return traverse_obj(user_data, (
-            ('userInfo', 'user_info', 'user'),
-            ('user', None),
-            ('secUid', 'sec_uid'), {str}, any))
+        if self._KNOWN_APP_INFO:
+            try:
+                return self._extract_aweme_app(video_id)
+            except ExtractorError as e:
+                e.expected = True
+                self.report_warning(f'{e}; trying with webpage')
 
-    def _extract_sec_uid_from_app(self, user_name):
+        url = self._create_url(user_id, video_id)
+        video_data, status = self._extract_web_data_and_status(url, video_id)
+
+        if video_data and status == 0:
+            return self._parse_aweme_video_web(video_data, url, video_id)
+        elif status in (10216, 10222):
+            # 10216: private post; 10222: private account
+            self.raise_login_required(
+                'You do not have permission to view this post. Log into an account that has access')
+        elif status == 10204:
+            raise ExtractorError('Your IP address is blocked from accessing this post', expected=True)
+        raise ExtractorError(f'Video not available, status code {status}', video_id=video_id)
+'''
+new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallback_app_info=False):
+        saved_known = None
+        if fallback_app_info and not self._KNOWN_APP_INFO:
+            saved_known = self.__dict__.get('_KNOWN_APP_INFO')
+            self.__dict__['_KNOWN_APP_INFO'] = list(self._FALLBACK_APP_INFO)
+            self._APP_INFO_POOL = None
+            self._APP_INFO = None
+            self._APP_USER_AGENT = None
         try:
-            user_data = self._call_api(
-                'user/detail', user_name,
-                query={'unique_id': user_name}, fatal=False,
-                note='Resolving secondary user ID with Android API',
-                errnote='Unable to resolve secondary user ID with Android API') or {}
-        except ExtractorError as e:
-            self.report_warning(f'Android API user lookup failed: {e}')
-            return None
+            for app_attempt in range(2):
+                try:
+                    return self._extract_aweme_app(video_id)
+                except ExtractorError as e:
+                    if app_attempt == 0 and not self._KNOWN_DEVICE_ID:
+                        self.report_warning(f'{e}; retrying TikTok app API with a fresh device session')
+                        self.__dict__.pop('_DEVICE_ID', None)
+                        self._APP_INFO_POOL = None
+                        self._APP_INFO = None
+                        self._APP_USER_AGENT = None
+                        time.sleep(random.uniform(1.0, 2.0))
+                        continue
+                    raise
+        finally:
+            if fallback_app_info and saved_known is None and '_KNOWN_APP_INFO' in self.__dict__:
+                self.__dict__.pop('_KNOWN_APP_INFO', None)
+                self._APP_INFO_POOL = None
+                self._APP_INFO = None
+                self._APP_USER_AGENT = None
 
-        return traverse_obj(user_data, (
-            ('user', 'user_info', 'userInfo'),
-            ('sec_uid', 'secUid'), {str}, any))
+    def _extract_aweme_from_user_feed(self, url, video_id):
+        # Last-resort fallback for authenticated/private TikTok posts.
+        try:
+            path_parts = [p for p in urllib.parse.urlparse(url).path.split('/') if p]
+            user_name = next((p[1:] for p in path_parts if p.startswith('@')), None)
+            if not user_name or user_name == '_':
+                return None
 
-'''
+            user_ie = TikTokUserIE(self._downloader)
+            has_auth = user_ie._has_auth_cookies()
+            impersonate = user_ie._auth_impersonate_arg(default=None)
 
-if "def _extract_sec_uid_from_web_api" not in text:
-    if user_marker not in text:
-        print("ERROR: Could not locate TikTokUserIE secUid insertion marker", file=sys.stderr)
-        sys.exit(5)
-    text = text.replace(user_marker, user_helpers + user_marker, 1)
+            sec_uid = self._downloader.cache.load('tiktok-secuid', user_name)
+            if isinstance(sec_uid, str) and sec_uid.startswith('MS4wLjABAAAA'):
+                self.write_debug(f'Using cached TikTok secUid for @{user_name}')
+            else:
+                sec_uid = None
 
-old_fallback = '''            else:
-                sec_uid = self._extract_sec_uid_from_embed(user_name)
-                fail_early = False
-'''
-new_fallback = '''            else:
-                sec_uid = self._extract_sec_uid_from_web_api(user_name)
+            if not sec_uid and has_auth:
+                profile_page = user_ie._download_webpage(
+                    user_ie._UPLOADER_URL_FORMAT % user_name, user_name,
+                    note='Resolving user ID from authenticated profile page',
+                    errnote='Unable to resolve user ID from authenticated profile page',
+                    fatal=False, headers=user_ie._generate_blockbuster_headers(),
+                    impersonate=user_ie._auth_impersonate_arg(default=True)) or ''
+                try:
+                    universal = user_ie._get_universal_data(profile_page, user_name) or {}
+                except Exception:
+                    universal = {}
+                sec_uid = traverse_obj(universal, ('webapp.user-detail', 'userInfo', 'user', 'secUid', {str}))
                 if not sec_uid:
-                    sec_uid = self._extract_sec_uid_from_app(user_name)
-                if not sec_uid:
-                    sec_uid = self._extract_sec_uid_from_embed(user_name)
-                fail_early = False
+                    sec_uid = self._search_regex(
+                        (r'"secUid"\\s*:\\s*"(MS4wLjABAAAA[^"\\\\]+)"',
+                         r'"sec_uid"\\s*:\\s*"(MS4wLjABAAAA[^"\\\\]+)"',
+                         r'\\bsecUid(?:%22|%3A|=)+(MS4wLjABAAAA[A-Za-z0-9_-]+)'),
+                        profile_page, 'authenticated profile secUid',
+                        default=None, fatal=False)
+
+            if not sec_uid:
+                sec_uid = user_ie._extract_sec_uid_from_embed(user_name)
+            if not sec_uid:
+                self.report_warning(
+                    'Unable to resolve TikTok secUid for user-feed fallback. '
+                    'Open/download any working post from this account once so its secUid can be cached',
+                    video_id=video_id)
+                return None
+
+            self._cache_sec_uid(user_name, sec_uid)
+
+            cursor = int(time.time() * 1E3)
+            seen_cursors = set()
+            for page in range(1, 101):
+                if cursor in seen_cursors or cursor < 1472706000000:
+                    break
+                seen_cursors.add(cursor)
+                if page > 1:
+                    time.sleep(random.uniform(0.3, 0.8))
+                response = user_ie._download_json(
+                    user_ie._API_BASE_URL, user_name,
+                    note=f'Looking up post in user feed (page {page})',
+                    errnote='Unable to look up post in user feed',
+                    fatal=False,
+                    query=user_ie._build_web_query(sec_uid, cursor),
+                    impersonate=impersonate) or {}
+
+                items = list(traverse_obj(response, ('itemList', ..., {dict})))
+                for item in items:
+                    if str(item.get('id')) == str(video_id):
+                        self.write_debug(f'Found {video_id} in TikTok user feed fallback on page {page}')
+                        return item
+
+                if not items or (not response.get('hasMorePrevious') and not response.get('hasMore')):
+                    break
+
+                old_cursor = cursor
+                next_cursor = traverse_obj(
+                    response, ('itemList', -1, 'createTime', {lambda x: int(x * 1E3)}))
+                if not next_cursor or next_cursor == old_cursor:
+                    cursor = old_cursor - 7 * 86_400_000
+                else:
+                    cursor = next_cursor
+        except Exception as e:
+            self.report_warning(f'TikTok user-feed fallback failed: {e}', video_id=video_id)
+        return None
+
+    def _real_extract(self, url):
+        mobj = self._match_valid_url(url)
+        video_id, user_id = mobj.group('id', 'user_id')
+        post_type = mobj.groupdict().get('post_type') or 'video'
+        has_auth_cookies = self._has_auth_cookies()
+
+        # Respect explicit user-provided app_info/device_id when not using authenticated web cookies.
+        if self._KNOWN_APP_INFO and not has_auth_cookies:
+            try:
+                return self._extract_aweme_app_with_retry(video_id)
+            except ExtractorError as e:
+                e.expected = True
+                self.report_warning(f'{e}; trying with webpage')
+
+        web_url = f'https://www.tiktok.com/@{user_id or "_"}/{post_type}/{video_id}'
+        try:
+            video_data, status = self._extract_web_data_and_status(web_url, video_id)
+        except ExtractorError as web_error:
+            try:
+                self.report_warning(
+                    f'{web_error.orig_msg}; web extraction failed, trying TikTok app API fallback',
+                    video_id=video_id)
+                return self._extract_aweme_app_with_retry(video_id, fallback_app_info=True)
+            except ExtractorError as app_error:
+                app_error.expected = True
+                self.report_warning(
+                    f'{app_error}; trying TikTok user-feed fallback', video_id=video_id)
+
+            video_data = self._extract_aweme_from_user_feed(web_url, video_id)
+            status = 0 if video_data else -1
+            if not video_data:
+                raise web_error
+
+        if video_data and status == 0:
+            return self._parse_aweme_video_web(video_data, web_url, video_id)
+        elif status in (10216, 10222):
+            # 10216: private post; 10222: private account
+            self.raise_login_required(
+                'You do not have permission to view this post. Log into an account that has access')
+        elif status == 10204:
+            raise ExtractorError('Your IP address is blocked from accessing this post', expected=True)
+        raise ExtractorError(f'Video not available, status code {status}', video_id=video_id)
 '''
+if 'def _extract_aweme_from_user_feed(' not in text:
+    text = replace_once(text, old_tiktok_real, new_tiktok_real, 'TikTokIE._real_extract', 8)
 
-if "sec_uid = self._extract_sec_uid_from_web_api(user_name)" not in text:
-    if old_fallback not in text:
-        print("ERROR: Could not locate TikTokUserIE fallback block", file=sys.stderr)
-        sys.exit(6)
-    text = text.replace(old_fallback, new_fallback, 1)
+# 8. TikTokUserIE._entries: cache secUid, auth-aware impersonation, and retry on empty JSON (yt-dlp#17548).
+old_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
+        display_id = user_name or sec_uid
+        seen_ids = set()
 
-path.write_text(text, encoding="utf-8")
-print(f"Patched {path}")
-
-# yt-dlp deliberately excludes image-only formats from its normal default selector.
-# For image-only entries (such as our TikTok slideshow children), choose the image
-# format automatically. Normal video/audio entries retain upstream selection.
-ydl_path = Path("yt_dlp/YoutubeDL.py")
-ydl = ydl_path.read_text(encoding="utf-8")
-old_fmt = '''    def _default_format_spec(self, info_dict):
-        prefer_best = (
+        cursor = int(time.time() * 1E3)
+        for page in itertools.count(1):
+            for retry in self.RetryManager():
+                response = self._download_json(
+                    self._API_BASE_URL, display_id, f'Downloading page {page}',
+                    query=self._build_web_query(sec_uid, cursor))
 '''
-new_fmt = '''    def _default_format_spec(self, info_dict):
-        formats = self._get_formats(info_dict)
-        if formats and all(f.get('vcodec') == 'images' for f in formats):
-            return '*[vcodec=images]'
+new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
+        display_id = user_name or sec_uid
+        self._cache_sec_uid(user_name, sec_uid)
+        seen_ids = set()
 
-        prefer_best = (
+        cursor = int(time.time() * 1E3)
+        for page in itertools.count(1):
+            for retry in self.RetryManager():
+                impersonate = self._auth_impersonate_arg(default=None)
+                try:
+                    response = self._download_json(
+                        self._API_BASE_URL, display_id, f'Downloading page {page}',
+                        query=self._build_web_query(sec_uid, cursor),
+                        impersonate=impersonate)
+                except ExtractorError as e:
+                    if isinstance(e.cause, json.JSONDecodeError) and e.cause.pos == 0:
+                        retry.error = e
+                        continue
+                    raise
 '''
-if "all(f.get('vcodec') == 'images' for f in formats)" not in ydl:
-    if old_fmt not in ydl:
-        print("ERROR: Could not locate YoutubeDL._default_format_spec", file=sys.stderr)
-        sys.exit(9)
-    ydl = ydl.replace(old_fmt, new_fmt, 1)
-    ydl_path.write_text(ydl, encoding="utf-8")
-    print(f"Patched {ydl_path}")
+if 'isinstance(e.cause, json.JSONDecodeError) and e.cause.pos == 0:' not in text.split('class TikTokUserIE')[1].split('class TikTokBaseListIE')[0]:
+    text = replace_once(text, old_user_entries, new_user_entries, 'TikTokUserIE._entries', 9)
 
-print("TikTok: videos unchanged; slideshow entries expose real image formats and auto-select images by default")
+# 9. TikTokUserIE._real_extract: reuse cached secUid for watched profiles + UA-safe impersonation.
+old_user_real = '''    def _real_extract(self, url):
+        user_name, sec_uid = self._match_id(url), None
+        if re.fullmatch(r'MS4wLjABAAAA[\\w-]{64}', user_name):
+            user_name, sec_uid = None, user_name
+            fail_early = True
+        else:
+            webpage = self._download_webpage(
+                self._UPLOADER_URL_FORMAT % user_name, user_name,
+                'Downloading user webpage', 'Unable to download user webpage',
+                impersonate=True, fatal=False, headers=self._generate_blockbuster_headers()) or ''
+'''
+new_user_real = '''    def _real_extract(self, url):
+        user_name, sec_uid = self._match_id(url), None
+
+        if not re.fullmatch(r'MS4wLjABAAAA[\\w-]{64}', user_name):
+            cached_sec_uid = self._downloader.cache.load('tiktok-secuid', user_name)
+            if isinstance(cached_sec_uid, str) and cached_sec_uid.startswith('MS4wLjABAAAA'):
+                self.write_debug(f'Using cached TikTok secUid for watched profile @{user_name}')
+                return self.playlist_result(
+                    self._entries(cached_sec_uid, user_name, False), cached_sec_uid, user_name)
+
+        if re.fullmatch(r'MS4wLjABAAAA[\\w-]{64}', user_name):
+            user_name, sec_uid = None, user_name
+            fail_early = True
+        else:
+            webpage = self._download_webpage(
+                self._UPLOADER_URL_FORMAT % user_name, user_name,
+                'Downloading user webpage', 'Unable to download user webpage',
+                impersonate=self._auth_impersonate_arg(default=True),
+                fatal=False, headers=self._generate_blockbuster_headers()) or ''
+'''
+if 'Using cached TikTok secUid for watched profile' not in text:
+    text = replace_once(text, old_user_real, new_user_real, 'TikTokUserIE._real_extract', 10)
+
+path.write_text(text, encoding='utf-8')
+print(f'Patched {path}: /photo/ URLs, web-first extraction, slideshow metadata & image ext selection, secUid cache, and item_list retry')
