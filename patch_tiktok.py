@@ -43,8 +43,13 @@ base_helpers = '''    _FALLBACK_APP_INFO = ['/musical_ly/35.1.3/2023501030/1233'
         return bool(cookie_names & {'sessionid', 'sessionid_ss', 'sid_tt'})
 
     def _has_custom_user_agent(self):
+        from ..utils.networking import std_headers
         headers = self.get_param('http_headers') or {}
-        return any(k.lower() == 'user-agent' and v for k, v in headers.items())
+        default_ua = std_headers.get('User-Agent')
+        for k, v in headers.items():
+            if k.lower() == 'user-agent' and v:
+                return v != default_ua
+        return False
 
     def _auth_impersonate_arg(self, default=True):
         # TikTok cookies require the matching browser User-Agent (yt-dlp#18045).
@@ -468,7 +473,6 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
     def _real_extract(self, url):
         mobj = self._match_valid_url(url)
         video_id, user_id = mobj.group('id', 'user_id')
-        post_type = mobj.groupdict().get('post_type') or 'video'
         has_auth_cookies = self._has_auth_cookies()
 
         # Respect explicit user-provided app_info/device_id when not using authenticated web cookies.
@@ -479,7 +483,8 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
                 e.expected = True
                 self.report_warning(f'{e}; trying with webpage')
 
-        web_url = f'https://www.tiktok.com/@{user_id or "_"}/{post_type}/{video_id}'
+        # Always fetch /video/<id> for SSR: TikTok omits webapp.video-detail on /photo/<id> pages.
+        web_url = self._create_url(user_id, video_id)
         try:
             video_data, status = self._extract_web_data_and_status(web_url, video_id)
         except ExtractorError as web_error:
