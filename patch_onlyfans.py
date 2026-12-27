@@ -9,16 +9,25 @@ import time
 from urllib.parse import urlencode, urlparse
 
 from .common import InfoExtractor
-from ..utils import ExtractorError, int_or_none, traverse_obj, url_or_none
+from ..utils import (
+    ExtractorError,
+    determine_ext,
+    filter_dict,
+    int_or_none,
+    traverse_obj,
+    url_or_none,
+)
 
 
 class OnlyFansBaseIE(InfoExtractor):
     _RULES_URL = 'https://raw.githubusercontent.com/DATAHOARDERS/dynamic-rules/main/onlyfans.json'
     _API = 'https://onlyfans.com/api2/v2'
     _DEFAULT_UA = (
-        'Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36')
-    _AUTO_X_BC = None
+        'Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36')
+    _IMAGE_EXTS = frozenset({'jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'})
+    _VIDEO_EXTS = frozenset({'mp4', 'mov', 'webm', 'm4v'})
+    _AUDIO_EXTS = frozenset({'mp3', 'm4a', 'ogg', 'wav', 'aac'})
 
     def _auth_id(self):
         cookies = self._get_cookies('https://onlyfans.com/')
@@ -31,22 +40,39 @@ class OnlyFansBaseIE(InfoExtractor):
         return auth_id.value
 
     def _rules(self):
+        cached = getattr(self, '_cached_rules', None)
+        if cached:
+            return cached
         rules = self._download_json(self._RULES_URL, None, note='Downloading current OnlyFans signing rules')
         required = ('static_param', 'format', 'checksum_indexes', 'checksum_constant', 'app_token')
         if not all(k in rules for k in required):
             raise ExtractorError('OnlyFans dynamic signing rules are incomplete', expected=True)
+        self._cached_rules = rules
         return rules
 
-    def _user_agent(self):
+    def _custom_user_agent(self):
         values = self._configuration_arg('user_agent', ie_key='OnlyFans')
         if values and values[0]:
             return values[0]
         configured = self.get_param('http_headers') or {}
-        return configured.get('User-Agent') or configured.get('user-agent') or self._DEFAULT_UA
+        for k, v in configured.items():
+            if k.lower() == 'user-agent' and v:
+                return v
+        return None
+
+    def _user_agent(self):
+        return self._custom_user_agent() or self._DEFAULT_UA
+
+    def _impersonate_arg(self):
+        return None if self._custom_user_agent() else True
 
     def _bootstrap_x_bc(self, video_id=None):
-        if self._AUTO_X_BC:
-            return self._AUTO_X_BC
+        cached = getattr(self, '_auto_x_bc', None)
+        if cached:
+            return cached
+        if getattr(self, '_auto_x_bc_checked', False):
+            return None
+        self._auto_x_bc_checked = True
 
         page_url = 'https://onlyfans.com/'
         if video_id and not str(video_id).isdigit():
@@ -57,12 +83,11 @@ class OnlyFansBaseIE(InfoExtractor):
             webpage, handle = self._download_webpage_handle(
                 page_url, str(video_id or 'onlyfans'),
                 note='Bootstrapping OnlyFans browser session', fatal=False,
-                headers={'User-Agent': self._user_agent()}, impersonate='chrome')
+                headers={'User-Agent': self._user_agent()}, impersonate=self._impersonate_arg())
         except Exception as e:
             self.write_debug(f'OnlyFans x-bc bootstrap page failed: {e}')
             return None
 
-        # Some deployments/proxies can expose it as a response header.
         if handle:
             headers = getattr(handle, 'headers', None) or {}
             for key in ('x-bc', 'X-BC', 'X-Bc'):
@@ -71,14 +96,13 @@ class OnlyFansBaseIE(InfoExtractor):
                 except Exception:
                     value = None
                 if value:
-                    self._AUTO_X_BC = value
+                    self._auto_x_bc = value
                     self.write_debug('Auto-detected OnlyFans x-bc from response headers')
                     return value
 
         if not webpage:
             return None
 
-        # Best-effort extraction from server-rendered bootstrap state / inline JS.
         patterns = (
             r'["\']x-bc["\']\s*[:=]\s*["\']([^"\']{20,})',
             r'["\']x_bc["\']\s*[:=]\s*["\']([^"\']{20,})',
@@ -88,7 +112,7 @@ class OnlyFansBaseIE(InfoExtractor):
             match = re.search(pattern, webpage, flags=re.I)
             if match:
                 value = match.group(1).replace('\\/', '/').replace('\\u002F', '/')
-                self._AUTO_X_BC = value
+                self._auto_x_bc = value
                 self.write_debug('Auto-detected OnlyFans x-bc from authenticated page bootstrap data')
                 return value
 
@@ -112,7 +136,7 @@ class OnlyFansBaseIE(InfoExtractor):
 
         raise ExtractorError(
             'OnlyFans x-bc is not present in cookies and was not exposed by the authenticated webpage. '
-            'The browser normally generates/stores it outside the cookie jar. '
+            'The browser normally generates/stores it in localStorage (bcTokenSha). '
             'Pass it once with --extractor-args "onlyfans:x_bc=VALUE".', expected=True)
 
     def _signed_json(self, url, video_id, *, note=None, query=None):
@@ -145,7 +169,7 @@ class OnlyFansBaseIE(InfoExtractor):
 
         self.write_debug(f'OnlyFans signed API path: {signed_path}')
         return self._download_json(
-            request_url, video_id, note=note, headers=headers, impersonate='chrome')
+            request_url, video_id, note=note, headers=headers, impersonate=self._impersonate_arg())
 
     def _media_entries(self, post, username=None):
         post_id = str(post.get('id') or '')
@@ -154,27 +178,49 @@ class OnlyFansBaseIE(InfoExtractor):
         username = username or author.get('username')
         entries = []
         for idx, media in enumerate(post.get('media') or (), 1):
-            media_type = media.get('type')
+            if not isinstance(media, dict) or media.get('canView') is False:
+                continue
+            media_type = (media.get('type') or '').lower()
             url = traverse_obj(media, (
-                ('source', ('files', 'full', 'url'), ('files', 'source', 'url'), 'url'),
+                (('files', 'full', 'url'), ('files', 'source', 'url'), ('source', 'source'), 'full', 'source', 'url'),
                 {url_or_none}, any))
             if not url:
                 continue
+            thumbnail = traverse_obj(media, (
+                (('files', 'thumb', 'url'), ('files', 'preview', 'url'), 'thumb', 'preview', 'squarePreview'),
+                {url_or_none}, any))
             media_id = str(media.get('id') or f'{post_id}_{idx:02d}')
-            entry = {
+            entry = filter_dict({
                 'id': media_id,
                 'title': title,
                 'uploader': username,
                 'uploader_id': str(author.get('id') or '') or None,
                 'webpage_url': f'https://onlyfans.com/{post_id}/{username}' if username else None,
                 'timestamp': int_or_none(post.get('postedAtPrecise')),
-            }
-            if media_type == 'video':
-                entry.update({'url': url, 'ext': 'mp4'})
-            else:
+                'thumbnail': thumbnail,
+            })
+            raw_ext = determine_ext(url, default_ext='').lower()
+            if media_type in ('video', 'gif'):
                 entry.update({
-                    'formats': [{'format_id': 'onlyfans_image', 'url': url, 'vcodec': 'none', 'acodec': 'none'}],
-                    'ext': 'jpg',
+                    'url': url,
+                    'ext': raw_ext if raw_ext in self._VIDEO_EXTS else 'mp4',
+                })
+            elif media_type == 'audio':
+                entry.update({
+                    'url': url,
+                    'ext': raw_ext if raw_ext in self._AUDIO_EXTS else 'mp3',
+                    'vcodec': 'none',
+                })
+            else:
+                img_ext = raw_ext if raw_ext in self._IMAGE_EXTS else 'jpg'
+                entry.update({
+                    'formats': [{
+                        'format_id': 'onlyfans_image',
+                        'url': url,
+                        'ext': img_ext,
+                        'vcodec': 'none',
+                        'acodec': 'none',
+                    }],
                 })
             entries.append(entry)
         return entries
@@ -199,36 +245,53 @@ class OnlyFansPostIE(OnlyFansBaseIE):
 
 class OnlyFansUserIE(OnlyFansBaseIE):
     IE_NAME = 'onlyfans:user'
-    _VALID_URL = r'https?://(?:www\.)?onlyfans\.com/(?P<id>(?!my(?:/|$)|api2(?:/|$))[\w.-]+)(?:/(?:videos|photos))?/?(?:[?#].*)?$'
+    _VALID_URL = r'https?://(?:www\.)?onlyfans\.com/(?P<id>(?!my(?:/|$)|api2(?:/|$))[\w.-]+)(?:/(?:videos|photos|media))?/?(?:[?#].*)?$'
+    _PAGE_LIMIT = 50
 
     def _entries(self, user_id, username):
         after = None
         seen = set()
+        seen_cursors = set()
         while True:
             query = {
-                'limit': 100, 'order': 'publish_date_asc', 'skip_users': 'all',
+                'limit': self._PAGE_LIMIT, 'order': 'publish_date_asc', 'skip_users': 'all',
                 'skip_users_dups': 1, 'pinned': 0, 'format': 'infinite',
             }
             if after is not None:
                 query['afterPublishTime'] = after
-            posts = self._signed_json(
+            payload = self._signed_json(
                 f'{self._API}/users/{user_id}/posts', username,
                 note='Downloading OnlyFans timeline', query=query)
+            if isinstance(payload, dict):
+                posts = payload.get('list') or []
+                has_more = payload.get('hasMore')
+                tail_marker = payload.get('tailMarker')
+            elif isinstance(payload, list):
+                posts = payload
+                has_more = len(posts) >= self._PAGE_LIMIT
+                tail_marker = None
+            else:
+                break
+
             if not isinstance(posts, list) or not posts:
                 break
             new_posts = 0
             for post in posts:
+                if not isinstance(post, dict):
+                    continue
                 post_id = str(post.get('id') or '')
                 if not post_id or post_id in seen:
                     continue
                 seen.add(post_id)
                 new_posts += 1
                 yield from self._media_entries(post, username)
-            if not new_posts or len(posts) < 100:
+            if not new_posts or has_more is False:
                 break
-            after = posts[-1].get('postedAtPrecise') or posts[-1].get('postedAt')
-            if after is None:
+            next_after = tail_marker or posts[-1].get('postedAtPrecise') or posts[-1].get('postedAt')
+            if next_after is None or next_after in seen_cursors:
                 break
+            seen_cursors.add(next_after)
+            after = next_after
 
     def _real_extract(self, url):
         username = self._match_id(url)
