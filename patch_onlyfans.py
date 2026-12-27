@@ -51,12 +51,14 @@ class OnlyFansBaseIE(InfoExtractor):
         return rules
 
     def _custom_user_agent(self):
+        from ..utils.networking import std_headers
         values = self._configuration_arg('user_agent', ie_key='OnlyFans')
         if values and values[0]:
             return values[0]
         configured = self.get_param('http_headers') or {}
+        default_ua = std_headers.get('User-Agent')
         for k, v in configured.items():
-            if k.lower() == 'user-agent' and v:
+            if k.lower() == 'user-agent' and v and v != default_ua:
                 return v
         return None
 

@@ -163,7 +163,8 @@ class TikTokPatchTests(unittest.TestCase):
         self.assertEqual(res['id'], '7604865440145280263')
         ie._extract_aweme_app.assert_not_called()
         called_url = ie._extract_web_data_and_status.call_args[0][0]
-        self.assertIn('/photo/7604865440145280263', called_url)
+        # TikTok SSR only populates webapp.video-detail on /video/<id>, even for photo slideshows.
+        self.assertEqual(called_url, 'https://www.tiktok.com/@creator/video/7604865440145280263')
 
     def test_tiktok_web_failure_falls_back_to_app_then_user_feed(self):
         ydl = YoutubeDL({'quiet': True})
@@ -281,8 +282,21 @@ class TikTokPatchTests(unittest.TestCase):
 
         ie._extract_web_data_and_status('https://www.tiktok.com/@u/video/1', '1', fatal=False)
         _, kwargs = ie._download_webpage_handle.call_args
-        # Must NOT override user's custom User-Agent with impersonate='chrome'
-        self.assertNotEqual(kwargs.get('impersonate'), 'chrome')
+        # Must NOT override user's custom User-Agent with browser impersonation
+        self.assertIsNone(kwargs.get('impersonate'))
+
+    def test_default_user_agent_keeps_impersonation_enabled(self):
+        ydl = YoutubeDL({'quiet': True})
+        tiktok_ie = TikTokIE(ydl)
+        tiktok_ie._get_cookies = mock.MagicMock(return_value={})
+        tiktok_ie._download_webpage_handle = mock.MagicMock(return_value=False)
+
+        tiktok_ie._extract_web_data_and_status('https://www.tiktok.com/@u/video/1', '1', fatal=False)
+        _, kwargs = tiktok_ie._download_webpage_handle.call_args
+        self.assertTrue(kwargs.get('impersonate'))
+
+        of_ie = OnlyFansBaseIE(ydl)
+        self.assertTrue(of_ie._impersonate_arg())
 
     def test_tiktok_user_entries_retries_empty_api_response(self):
         ydl = YoutubeDL({'quiet': True, 'extractor_retries': 2})
