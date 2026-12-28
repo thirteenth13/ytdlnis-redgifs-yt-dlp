@@ -418,6 +418,66 @@ class TikTokPatchTests(unittest.TestCase):
         self.assertEqual(mock_sleep.call_count, 1)
         self.assertEqual(res['id'], sec_uid)
 
+    def test_tiktok_user_feed_fallback_prefers_aweme_play_urls(self):
+        ydl = YoutubeDL({'quiet': True})
+        ie = TikTokIE(ydl)
+        feed_item = {
+            'id': '7723414585964809492',
+            'desc': 'demo',
+            'createTime': 1798247608,
+            'author': {
+                'uniqueId': 'marmelatka90',
+                'id': '123',
+                'nickname': 'Marmelatka',
+                'secUid': 'MS4wLjABAAAA_feed_test_secuid',
+            },
+            'video': {
+                'width': 576,
+                'height': 1024,
+                'duration': 11,
+                'playAddr': 'https://v16-webapp-prime.us.tiktok.com/video/tos/dead-play',
+                'downloadAddr': 'https://v16-webapp-prime.us.tiktok.com/video/tos/dead-dl',
+                'bitrateInfo': [
+                    {
+                        'PlayAddr': {
+                            'UrlKey': 'v14044g50000_bytevc1_540p_560195',
+                            'DataSize': 818025,
+                            'UrlList': [
+                                'https://v16-webapp-prime.us.tiktok.com/video/tos/dead1',
+                                'https://v19-webapp-prime.us.tiktok.com/video/tos/dead2',
+                                'https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=abc123&is_play_url=1&item_id=7723414585964809492',
+                            ],
+                        },
+                    },
+                    {
+                        'PlayAddr': {
+                            'UrlKey': 'v14044g50000_h264_540p_330481',
+                            'DataSize': 482585,
+                            'UrlList': [
+                                'https://v16-webapp-prime.us.tiktok.com/video/tos/dead3',
+                                'https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=def456&is_play_url=1&item_id=7723414585964809492',
+                            ],
+                        },
+                    },
+                ],
+            },
+            'music': {
+                'playUrl': 'https://v19.tiktokcdn-us.com/music.mp3',
+            },
+        }
+        ie._extract_web_data_and_status = mock.MagicMock(side_effect=ExtractorError('HTTP Error 403'))
+        ie._extract_aweme_app_with_retry = mock.MagicMock(side_effect=ExtractorError('App empty'))
+        ie._extract_aweme_from_user_feed = mock.MagicMock(return_value=feed_item)
+
+        res = ie._real_extract('https://www.tiktok.com/@marmelatka90/video/7723414585964809492')
+        video_formats = [f for f in res['formats'] if f.get('vcodec') != 'none']
+        self.assertEqual(len(video_formats), 2)
+        self.assertTrue(all('www.tiktok.com/aweme/v1/play/' in f['url'] for f in video_formats))
+        self.assertTrue(all((f.get('http_headers') or {}).get('Referer') == 'https://www.tiktok.com/' for f in video_formats))
+        # Audio stream on tiktokcdn is preserved alongside aweme/v1/play video streams
+        self.assertTrue(any(f.get('format_id') == 'audio' for f in res['formats']))
+
+
 
 
 class ImageDefaultFormatTests(unittest.TestCase):

@@ -314,6 +314,30 @@ new_app_author = old_app_author + '''        self._cache_sec_uid(author_info.get
 if "self._cache_sec_uid(author_info.get('uploader'), author_info.get('channel_id'))" not in text:
     text = replace_once(text, old_app_author, new_app_author, '_parse_aweme_video_app author_info', 5)
 
+# 4b. Preserve playable www.tiktok.com/aweme/v1/play/ streams for user-feed fallback items
+#     (whose webapp-prime URLs lack an SSR-bound tt_chain_token and return HTTP 403).
+old_web_formats_return = '''        # Filter out broken formats, see https://github.com/yt-dlp/yt-dlp/issues/11034
+        return [f for f in formats if urllib.parse.urlparse(f['url']).hostname != 'www.tiktok.com']
+'''
+new_web_formats_return = '''        if aweme_detail.get('_from_user_feed'):
+            play_api_formats = []
+            audio_formats = []
+            for f in formats:
+                parsed_url = urllib.parse.urlparse(f['url'])
+                if parsed_url.hostname == 'www.tiktok.com' and '/aweme/v1/play' in parsed_url.path:
+                    f.setdefault('http_headers', {})['Referer'] = self._WEBPAGE_HOST
+                    play_api_formats.append(f)
+                elif f.get('vcodec') == 'none':
+                    audio_formats.append(f)
+            if play_api_formats:
+                return play_api_formats + audio_formats
+
+        # Filter out broken formats, see https://github.com/yt-dlp/yt-dlp/issues/11034
+        return [f for f in formats if urllib.parse.urlparse(f['url']).hostname != 'www.tiktok.com']
+'''
+if "_from_user_feed" not in text:
+    text = replace_once(text, old_web_formats_return, new_web_formats_return, '_extract_web_formats return', 12)
+
 # 5. Hook slideshow parser and secUid caching into _parse_aweme_video_web.
 old_web_parse = '''    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
         author_info = traverse_obj(aweme_detail, (('authorInfo', 'author', None), {
@@ -521,6 +545,7 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
 
             video_data = self._extract_aweme_from_user_feed(web_url, video_id)
             if video_data:
+                video_data = {**video_data, '_from_user_feed': True}
                 status = 0
             elif web_error is not None:
                 raise web_error
