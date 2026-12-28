@@ -333,6 +333,92 @@ class TikTokPatchTests(unittest.TestCase):
         self.assertEqual(res['id'], sec_uid)
         ie._entries.assert_called_once_with(sec_uid, 'watched_creator', False)
 
+    def test_tiktok_extracts_mobile_reflow_video_detail(self):
+        ydl = YoutubeDL({'quiet': True})
+        ie = TikTokIE(ydl)
+        reflow_payload = {
+            '__DEFAULT_SCOPE__': {
+                'webapp.reflow.video.detail': {
+                    'statusCode': 0,
+                    'itemInfo': {
+                        'itemStruct': {
+                            'id': '7723414585964809492',
+                            'author': {
+                                'uniqueId': 'marmelatka90',
+                                'secUid': 'MS4wLjABAAAAreflow_secuid_test',
+                            },
+                            'video': {'playAddr': 'https://cdn.example.invalid/v.mp4'},
+                        },
+                    },
+                },
+            },
+        }
+        html = (
+            '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + json.dumps(reflow_payload)
+            + '</script>'
+        )
+        fake_urlh = mock.MagicMock(url='https://www.tiktok.com/@marmelatka90/video/7723414585964809492', extensions={})
+        ie._download_webpage_handle = mock.MagicMock(return_value=(html, fake_urlh))
+
+        video_data, status = ie._extract_web_data_and_status(
+            'https://www.tiktok.com/@marmelatka90/video/7723414585964809492', '7723414585964809492')
+        self.assertEqual(status, 0)
+        self.assertEqual(video_data['id'], '7723414585964809492')
+        self.assertEqual(video_data['author']['secUid'], 'MS4wLjABAAAAreflow_secuid_test')
+
+    def test_tiktok_empty_status_zero_falls_back_to_app_then_user_feed(self):
+        ydl = YoutubeDL({'quiet': True})
+        ie = TikTokIE(ydl)
+        ie._extract_web_data_and_status = mock.MagicMock(return_value=(None, 0))
+        ie._extract_aweme_app_with_retry = mock.MagicMock(side_effect=ExtractorError('App empty'))
+        ie._extract_aweme_from_user_feed = mock.MagicMock(return_value={'id': '7723414585964809492'})
+        ie._parse_aweme_video_web = mock.MagicMock(return_value={'id': '7723414585964809492', 'title': 'recovered'})
+
+        res = ie._real_extract('https://www.tiktok.com/@marmelatka90/video/7723414585964809492')
+        self.assertEqual(res['title'], 'recovered')
+        ie._extract_aweme_app_with_retry.assert_called_once_with('7723414585964809492', fallback_app_info=True)
+        ie._extract_aweme_from_user_feed.assert_called_once()
+
+    def test_tiktok_user_retries_once_on_403_before_embed_fallback(self):
+        ydl = YoutubeDL({'quiet': True})
+        ie = TikTokUserIE(ydl)
+        ie._downloader.cache = _FakeCache()
+        sec_uid = 'MS4wLjABAAAA' + 'z' * 64
+        profile_html = (
+            '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + json.dumps({
+                '__DEFAULT_SCOPE__': {
+                    'webapp.user-detail': {
+                        'statusCode': 0,
+                        'userInfo': {
+                            'user': {'secUid': sec_uid},
+                            'stats': {'videoCount': 10},
+                        },
+                    },
+                },
+            })
+            + '</script>'
+        )
+        attempts = {'n': 0}
+
+        def fake_download_webpage(*args, **kwargs):
+            attempts['n'] += 1
+            if attempts['n'] == 1:
+                raise _make_http_error(403)
+            return profile_html
+
+        ie._download_webpage = fake_download_webpage
+        ie._entries = mock.MagicMock(return_value=iter([]))
+
+        with mock.patch('yt_dlp.extractor.tiktok.time.sleep') as mock_sleep:
+            res = ie._real_extract('https://www.tiktok.com/@marmelatka90')
+
+        self.assertEqual(attempts['n'], 2)
+        self.assertEqual(mock_sleep.call_count, 1)
+        self.assertEqual(res['id'], sec_uid)
+
+
 
 class ImageDefaultFormatTests(unittest.TestCase):
     def test_image_format_selected_with_default_and_explicit_format_specs(self):

@@ -286,6 +286,21 @@ new_get_webpage = '''        def get_webpage(note='Downloading webpage'):
 if 'TikTok returned HTTP 403; retrying webpage once' not in text:
     text = replace_once(text, old_get_webpage, new_get_webpage, '_extract_web_data_and_status.get_webpage', 4)
 
+# 3b. Support mobile reflow SSR key (webapp.reflow.video.detail) when a mobile UA is passed.
+old_web_detail = '''        status = traverse_obj(universal_data, ('webapp.video-detail', 'statusCode', {int})) or 0
+        video_data = traverse_obj(universal_data, ('webapp.video-detail', 'itemInfo', 'itemStruct', {dict}))
+'''
+new_web_detail = '''        detail_data = (
+            traverse_obj(universal_data, ('webapp.video-detail', {dict}))
+            or traverse_obj(universal_data, ('webapp.reflow.video.detail', {dict}))
+            or {}
+        )
+        status = traverse_obj(detail_data, ('statusCode', {int})) or 0
+        video_data = traverse_obj(detail_data, ('itemInfo', 'itemStruct', {dict}))
+'''
+if 'webapp.reflow.video.detail' not in text:
+    text = replace_once(text, old_web_detail, new_web_detail, '_extract_web_data_and_status detail_data', 11)
+
 # 4. Cache secUid in _parse_aweme_video_app.
 old_app_author = '''        author_info = traverse_obj(aweme_detail, ('author', {
             'uploader': ('unique_id', {str}),
@@ -485,12 +500,18 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
 
         # Always fetch /video/<id> for SSR: TikTok omits webapp.video-detail on /photo/<id> pages.
         web_url = self._create_url(user_id, video_id)
+        web_error = None
+        video_data, status = None, -1
         try:
             video_data, status = self._extract_web_data_and_status(web_url, video_id)
-        except ExtractorError as web_error:
+        except ExtractorError as err:
+            web_error = err
+
+        if not video_data and (web_error is not None or status in (0, -1)):
+            reason = web_error.orig_msg if web_error is not None else f'Video not available, status code {status}'
             try:
                 self.report_warning(
-                    f'{web_error.orig_msg}; web extraction failed, trying TikTok app API fallback',
+                    f'{reason}; web extraction failed, trying TikTok app API fallback',
                     video_id=video_id)
                 return self._extract_aweme_app_with_retry(video_id, fallback_app_info=True)
             except ExtractorError as app_error:
@@ -499,8 +520,9 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
                     f'{app_error}; trying TikTok user-feed fallback', video_id=video_id)
 
             video_data = self._extract_aweme_from_user_feed(web_url, video_id)
-            status = 0 if video_data else -1
-            if not video_data:
+            if video_data:
+                status = 0
+            elif web_error is not None:
                 raise web_error
 
         if video_data and status == 0:
@@ -551,7 +573,7 @@ new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=Fals
 if 'isinstance(e.cause, json.JSONDecodeError) and e.cause.pos == 0:' not in text.split('class TikTokUserIE')[1].split('class TikTokBaseListIE')[0]:
     text = replace_once(text, old_user_entries, new_user_entries, 'TikTokUserIE._entries', 9)
 
-# 9. TikTokUserIE._real_extract: reuse cached secUid for watched profiles + UA-safe impersonation.
+# 9. TikTokUserIE._real_extract: reuse cached secUid for watched profiles + UA-safe impersonation + 403 retry.
 old_user_real = '''    def _real_extract(self, url):
         user_name, sec_uid = self._match_id(url), None
         if re.fullmatch(r'MS4wLjABAAAA[\\w-]{64}', user_name):
@@ -577,11 +599,28 @@ new_user_real = '''    def _real_extract(self, url):
             user_name, sec_uid = None, user_name
             fail_early = True
         else:
-            webpage = self._download_webpage(
-                self._UPLOADER_URL_FORMAT % user_name, user_name,
-                'Downloading user webpage', 'Unable to download user webpage',
-                impersonate=self._auth_impersonate_arg(default=True),
-                fatal=False, headers=self._generate_blockbuster_headers()) or ''
+            profile_headers = self._generate_blockbuster_headers()
+            impersonate = self._auth_impersonate_arg(default=True)
+            webpage = ''
+            for profile_attempt in range(2):
+                try:
+                    webpage = self._download_webpage(
+                        self._UPLOADER_URL_FORMAT % user_name, user_name,
+                        'Downloading user webpage', 'Unable to download user webpage',
+                        impersonate=impersonate, fatal=True, headers=profile_headers) or ''
+                    break
+                except ExtractorError as e:
+                    status = getattr(e.cause, 'status', None)
+                    if status == 403 and not profile_attempt:
+                        self.report_warning(
+                            'TikTok returned HTTP 403 for user webpage; retrying once after a short delay',
+                            video_id=user_name)
+                        time.sleep(random.uniform(2.0, 4.0))
+                        profile_headers = self._generate_blockbuster_headers()
+                        continue
+                    self.report_warning(f'Unable to download user webpage: {e.orig_msg}', video_id=user_name)
+                    webpage = ''
+                    break
 '''
 if 'Using cached TikTok secUid for watched profile' not in text:
     text = replace_once(text, old_user_real, new_user_real, 'TikTokUserIE._real_extract', 10)
