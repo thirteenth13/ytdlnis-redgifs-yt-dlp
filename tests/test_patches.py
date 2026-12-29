@@ -146,6 +146,63 @@ class RedGifsPatchTests(unittest.TestCase):
 
 
 class TikTokPatchTests(unittest.TestCase):
+    def setUp(self):
+        TikTokBaseIE._FEED_ITEM_CACHE.clear()
+
+    def test_tiktok_user_entries_caches_feed_items_for_fast_direct_video_extraction(self):
+        ydl = YoutubeDL({'quiet': True})
+        user_ie = TikTokUserIE(ydl)
+        user_ie._get_cookies = mock.MagicMock(return_value={})
+        feed_item = {
+            'id': '7723414585964809492',
+            'desc': 'Cached feed clip',
+            'createTime': 1700000500,
+            'author': {
+                'uniqueId': 'marmelatka90',
+                'id': '12345',
+                'nickname': 'Marmelatka',
+                'secUid': 'MS4wLjABAAAAcached_secuid',
+            },
+            'video': {
+                'id': 'v123456',
+                'playAddr': 'https://v16-webapp-prime.tiktok.com/video/tos/blocked.mp4',
+                'bitrateInfo': [{
+                    'GearName': 'normal_1080_0',
+                    'Bitrate': 900000,
+                    'PlayAddr': {
+                        'UrlList': [
+                            'https://v16-webapp-prime.tiktok.com/video/tos/blocked.mp4',
+                            'https://www.tiktok.com/aweme/v1/play/?faid=1988&video_id=v123456',
+                        ],
+                        'Width': 576,
+                        'Height': 1024,
+                    },
+                }],
+            },
+        }
+        user_ie._download_json = mock.MagicMock(return_value={
+            'itemList': [feed_item],
+            'hasMorePrevious': False,
+        })
+        entries = list(user_ie._entries('MS4wLjABAAAA' + 'e' * 64, 'marmelatka90'))
+        self.assertEqual(len(entries), 1)
+
+        # Now TikTokIE must resolve directly from cache without hitting webpage, app API, or user-feed again.
+        video_ie = TikTokIE(ydl)
+        video_ie._extract_web_data_and_status = mock.MagicMock(
+            side_effect=AssertionError('Should reuse cached feed item instead of fetching webpage'))
+        video_ie._extract_aweme_app_with_retry = mock.MagicMock(
+            side_effect=AssertionError('Should reuse cached feed item instead of calling app API'))
+        video_ie._extract_aweme_from_user_feed = mock.MagicMock(
+            side_effect=AssertionError('Should reuse cached feed item instead of re-scanning user feed'))
+
+        res = video_ie._real_extract('https://www.tiktok.com/@marmelatka90/video/7723414585964809492')
+        self.assertEqual(res['id'], '7723414585964809492')
+        self.assertEqual(res['uploader'], 'marmelatka90')
+        urls = [f['url'] for f in res['formats']]
+        self.assertTrue(any('www.tiktok.com/aweme/v1/play' in u for u in urls), urls)
+        self.assertFalse(any('webapp-prime.tiktok.com' in u for u in urls), urls)
+
     def test_tiktok_matches_photo_urls(self):
         self.assertTrue(TikTokIE.suitable('https://www.tiktok.com/@user/video/7604865440145280263'))
         self.assertTrue(TikTokIE.suitable('https://www.tiktok.com/@user/photo/7604865440145280263'))

@@ -30,6 +30,10 @@ base_helpers = '''    _FALLBACK_APP_INFO = ['/musical_ly/35.1.3/2023501030/1233'
         'heif': 2,
     }
 
+    _FEED_ITEM_CACHE = {}
+    _FEED_ITEM_CACHE_TTL = 6 * 3600
+    _FEED_ITEM_CACHE_MAX = 5000
+
     def _cache_sec_uid(self, user_name, sec_uid):
         downloader = getattr(self, '_downloader', None)
         if not downloader or not getattr(downloader, 'cache', None):
@@ -37,6 +41,33 @@ base_helpers = '''    _FALLBACK_APP_INFO = ['/musical_ly/35.1.3/2023501030/1233'
         if user_name and isinstance(sec_uid, str) and sec_uid.startswith('MS4wLjABAAAA'):
             downloader.cache.store('tiktok-secuid', user_name, sec_uid)
             self.write_debug(f'Cached TikTok secUid for @{user_name}')
+
+    def _cache_feed_item(self, item):
+        if not isinstance(item, dict):
+            return
+        vid = str_or_none(item.get('id'))
+        if not vid:
+            return
+        cache = TikTokBaseIE._FEED_ITEM_CACHE
+        now = time.monotonic()
+        cache.pop(vid, None)
+        cache[vid] = (now, item)
+        while len(cache) > self._FEED_ITEM_CACHE_MAX:
+            cache.pop(next(iter(cache)), None)
+
+    def _load_cached_feed_item(self, video_id):
+        vid = str_or_none(video_id)
+        if not vid:
+            return None
+        cache = TikTokBaseIE._FEED_ITEM_CACHE
+        entry = cache.get(vid)
+        if not entry:
+            return None
+        cached_at, item = entry
+        if time.monotonic() - cached_at > self._FEED_ITEM_CACHE_TTL:
+            cache.pop(vid, None)
+            return None
+        return item
 
     def _has_auth_cookies(self):
         cookie_names = set(self._get_cookies('https://www.tiktok.com/'))
@@ -490,10 +521,14 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
                     impersonate=impersonate) or {}
 
                 items = list(traverse_obj(response, ('itemList', ..., {dict})))
+                found_item = None
                 for item in items:
-                    if str(item.get('id')) == str(video_id):
+                    self._cache_feed_item(item)
+                    if found_item is None and str(item.get('id')) == str(video_id):
                         self.write_debug(f'Found {video_id} in TikTok user feed fallback on page {page}')
-                        return item
+                        found_item = item
+                if found_item is not None:
+                    return found_item
 
                 if not items or (not response.get('hasMorePrevious') and not response.get('hasMore')):
                     break
@@ -524,6 +559,20 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
 
         # Always fetch /video/<id> for SSR: TikTok omits webapp.video-detail on /photo/<id> pages.
         web_url = self._create_url(user_id, video_id)
+
+        # Fast path: reuse full item metadata already collected during TikTokUserIE pagination
+        # so multi-hundred-video profile downloads avoid redundant webpage/app/feed round-trips.
+        cached_item = self._load_cached_feed_item(video_id)
+        if cached_item:
+            try:
+                parsed = self._parse_aweme_video_web(
+                    {**cached_item, '_from_user_feed': True}, web_url, video_id)
+                if parsed and (parsed.get('formats') or parsed.get('entries')):
+                    self.write_debug(f'Using cached TikTok user-feed metadata for {video_id}')
+                    return parsed
+            except ExtractorError as cache_err:
+                self.write_debug(f'Cached TikTok user-feed metadata unusable for {video_id}: {cache_err}')
+
         web_error = None
         video_data, status = None, -1
         try:
@@ -564,7 +613,7 @@ if 'def _extract_aweme_from_user_feed(' not in text:
     text = replace_once(text, old_tiktok_real, new_tiktok_real, 'TikTokIE._real_extract', 8)
 
 # 8. TikTokUserIE._entries: cache secUid, auth-aware impersonation, inter-page pacing,
-#    retry on empty JSON / HTTP 429 / transient transport errors, and preserve collected items on late 429.
+#    retry on empty JSON / HTTP 429 / transient transport errors, cache items, and preserve collected items on late 429.
 old_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
         display_id = user_name or sec_uid
         seen_ids = set()
@@ -588,6 +637,16 @@ old_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=Fals
                     del self._DEVICE_ID
                     retry.error = ExtractorError(
                         f'{message}. Taking measures to avoid an infinite loop', expected=True)
+
+            for video in traverse_obj(response, ('itemList', lambda _, v: v['id'])):
+                video_id = video['id']
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+                webpage_url = self._create_url(display_id, video_id)
+                yield self.url_result(
+                    webpage_url, TikTokIE,
+                    **self._parse_aweme_video_web(video, webpage_url, video_id, extract_flat=True))
 '''
 new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
         display_id = user_name or sec_uid
@@ -661,6 +720,17 @@ new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=Fals
                         video_id=display_id)
                     return
                 raise
+
+            for video in traverse_obj(response, ('itemList', lambda _, v: v['id'])):
+                video_id = video['id']
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+                self._cache_feed_item(video)
+                webpage_url = self._create_url(display_id, video_id)
+                yield self.url_result(
+                    webpage_url, TikTokIE,
+                    **self._parse_aweme_video_web(video, webpage_url, video_id, extract_flat=True))
 '''
 if 'TikTok pagination stopped on page' not in text.split('class TikTokUserIE')[1].split('class TikTokBaseListIE')[0]:
     text = replace_once(text, old_user_entries, new_user_entries, 'TikTokUserIE._entries', 9)
