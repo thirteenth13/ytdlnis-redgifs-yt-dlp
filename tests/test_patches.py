@@ -333,6 +333,91 @@ class TikTokPatchTests(unittest.TestCase):
         self.assertEqual(res['id'], sec_uid)
         ie._entries.assert_called_once_with(sec_uid, 'watched_creator', False)
 
+    def test_tiktok_user_entries_paces_pages_and_retries_429(self):
+        ydl = YoutubeDL({'quiet': True, 'extractor_retries': 2})
+        ie = TikTokUserIE(ydl)
+        ie._get_cookies = mock.MagicMock(return_value={})
+
+        calls = {'n': 0}
+
+        def fake_download_json(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return {
+                    'itemList': [{'id': '101', 'createTime': 1700000100}],
+                    'hasMorePrevious': True,
+                }
+            if calls['n'] == 2:
+                raise _make_http_error(429)
+            return {
+                'itemList': [{'id': '102', 'createTime': 1700000000}],
+                'hasMorePrevious': False,
+            }
+
+        ie._download_json = fake_download_json
+        with mock.patch('yt_dlp.extractor.tiktok.time.sleep') as sleep_mock:
+            entries = list(ie._entries('MS4wLjABAAAA' + 'b' * 64, 'testuser'))
+
+        self.assertEqual([e['id'] for e in entries], ['101', '102'])
+        self.assertEqual(calls['n'], 3)
+        # Page 2 pacing sleep + HTTP 429 backoff sleep
+        self.assertGreaterEqual(sleep_mock.call_count, 2)
+
+    def test_tiktok_user_entries_preserves_collected_items_when_429_persists_on_later_page(self):
+        ydl = YoutubeDL({'quiet': True, 'extractor_retries': 1})
+        ie = TikTokUserIE(ydl)
+        ie._get_cookies = mock.MagicMock(return_value={})
+
+        calls = {'n': 0}
+
+        def fake_download_json(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return {
+                    'itemList': [
+                        {'id': '201', 'createTime': 1700000200},
+                        {'id': '202', 'createTime': 1700000100},
+                    ],
+                    'hasMorePrevious': True,
+                }
+            raise _make_http_error(429)
+
+        ie._download_json = fake_download_json
+        with mock.patch('yt_dlp.extractor.tiktok.time.sleep'):
+            entries = list(ie._entries('MS4wLjABAAAA' + 'c' * 64, 'testuser'))
+
+        self.assertEqual([e['id'] for e in entries], ['201', '202'])
+        self.assertEqual(calls['n'], 3)  # page 1 + page 2 attempt 1 + page 2 retry 1
+
+    def test_tiktok_user_entries_retries_transient_transport_error(self):
+        from yt_dlp.networking.exceptions import TransportError
+
+        ydl = YoutubeDL({'quiet': True, 'extractor_retries': 2})
+        ie = TikTokUserIE(ydl)
+        ie._get_cookies = mock.MagicMock(return_value={})
+
+        calls = {'n': 0}
+
+        def fake_download_json(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise ExtractorError(
+                    'Unable to download JSON metadata',
+                    cause=TransportError("Failed to resolve 'www.tiktok.com' ([Errno 7] No address associated with hostname)"),
+                )
+            return {
+                'itemList': [{'id': '301', 'createTime': 1700000300}],
+                'hasMorePrevious': False,
+            }
+
+        ie._download_json = fake_download_json
+        with mock.patch('yt_dlp.extractor.tiktok.time.sleep') as sleep_mock:
+            entries = list(ie._entries('MS4wLjABAAAA' + 'd' * 64, 'testuser'))
+
+        self.assertEqual([e['id'] for e in entries], ['301'])
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+
     def test_tiktok_extracts_mobile_reflow_video_detail(self):
         ydl = YoutubeDL({'quiet': True})
         ie = TikTokIE(ydl)

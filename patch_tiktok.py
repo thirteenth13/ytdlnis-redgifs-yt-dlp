@@ -563,7 +563,8 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
 if 'def _extract_aweme_from_user_feed(' not in text:
     text = replace_once(text, old_tiktok_real, new_tiktok_real, 'TikTokIE._real_extract', 8)
 
-# 8. TikTokUserIE._entries: cache secUid, auth-aware impersonation, and retry on empty JSON (yt-dlp#17548).
+# 8. TikTokUserIE._entries: cache secUid, auth-aware impersonation, inter-page pacing,
+#    retry on empty JSON / HTTP 429 / transient transport errors, and preserve collected items on late 429.
 old_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
         display_id = user_name or sec_uid
         seen_ids = set()
@@ -574,6 +575,19 @@ old_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=Fals
                 response = self._download_json(
                     self._API_BASE_URL, display_id, f'Downloading page {page}',
                     query=self._build_web_query(sec_uid, cursor))
+
+                # Avoid infinite loop caused by bad device_id
+                # See: https://github.com/yt-dlp/yt-dlp/issues/14031
+                current_batch = sorted(traverse_obj(response, ('itemList', ..., 'id', {str})))
+                if current_batch and current_batch == sorted(seen_ids):
+                    message = 'TikTok API keeps sending the same page'
+                    if self._KNOWN_DEVICE_ID:
+                        raise ExtractorError(
+                            f'{message}. Try again with a different device_id', expected=True)
+                    # The user didn't pass a device_id so we can reset it and retry
+                    del self._DEVICE_ID
+                    retry.error = ExtractorError(
+                        f'{message}. Taking measures to avoid an infinite loop', expected=True)
 '''
 new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=False):
         display_id = user_name or sec_uid
@@ -582,20 +596,73 @@ new_user_entries = '''    def _entries(self, sec_uid, user_name, fail_early=Fals
 
         cursor = int(time.time() * 1E3)
         for page in itertools.count(1):
-            for retry in self.RetryManager():
-                impersonate = self._auth_impersonate_arg(default=None)
-                try:
-                    response = self._download_json(
-                        self._API_BASE_URL, display_id, f'Downloading page {page}',
-                        query=self._build_web_query(sec_uid, cursor),
-                        impersonate=impersonate)
-                except ExtractorError as e:
-                    if isinstance(e.cause, json.JSONDecodeError) and e.cause.pos == 0:
-                        retry.error = e
-                        continue
-                    raise
+            if page > 1:
+                time.sleep(random.uniform(1.0, 2.0))
+            response = None
+            try:
+                for retry in self.RetryManager():
+                    impersonate = self._auth_impersonate_arg(default=None)
+                    try:
+                        response = self._download_json(
+                            self._API_BASE_URL, display_id, f'Downloading page {page}',
+                            query=self._build_web_query(sec_uid, cursor),
+                            impersonate=impersonate)
+                    except ExtractorError as e:
+                        cause = e.cause
+                        cause_status = getattr(cause, 'status', None)
+                        if isinstance(cause, json.JSONDecodeError) and cause.pos == 0:
+                            retry.error = e
+                            continue
+                        if cause_status == 429:
+                            if retry.attempt <= retry.retries:
+                                wait_sec = min(15.0, 3.0 * retry.attempt + random.uniform(1.0, 2.5))
+                                self.report_warning(
+                                    f'TikTok returned HTTP 429 on page {page}; retrying after {wait_sec:.1f}s',
+                                    video_id=display_id)
+                                time.sleep(wait_sec)
+                            retry.error = e
+                            continue
+                        is_transport_err = (
+                            cause is not None and cause_status is None
+                            and ('TransportError' in type(cause).__name__ or isinstance(cause, (TimeoutError, OSError))))
+                        if is_transport_err:
+                            if retry.attempt <= retry.retries:
+                                wait_sec = min(10.0, 2.0 * retry.attempt)
+                                self.report_warning(
+                                    f'TikTok network error on page {page}; retrying after {wait_sec:.1f}s',
+                                    video_id=display_id)
+                                time.sleep(wait_sec)
+                            retry.error = e
+                            continue
+                        raise
+
+                    # Avoid infinite loop caused by bad device_id
+                    # See: https://github.com/yt-dlp/yt-dlp/issues/14031
+                    current_batch = sorted(traverse_obj(response, ('itemList', ..., 'id', {str})))
+                    if current_batch and current_batch == sorted(seen_ids):
+                        message = 'TikTok API keeps sending the same page'
+                        if self._KNOWN_DEVICE_ID:
+                            raise ExtractorError(
+                                f'{message}. Try again with a different device_id', expected=True)
+                        # The user didn't pass a device_id so we can reset it and retry
+                        del self._DEVICE_ID
+                        retry.error = ExtractorError(
+                            f'{message}. Taking measures to avoid an infinite loop', expected=True)
+            except ExtractorError as e:
+                cause = e.cause
+                cause_status = getattr(cause, 'status', None)
+                is_transient = cause_status == 429 or (
+                    cause is not None and cause_status is None
+                    and ('TransportError' in type(cause).__name__ or isinstance(cause, (TimeoutError, OSError))))
+                if is_transient and seen_ids:
+                    self.report_warning(
+                        f'TikTok pagination stopped on page {page} ({e.orig_msg}); '
+                        f'keeping {len(seen_ids)} items collected so far',
+                        video_id=display_id)
+                    return
+                raise
 '''
-if 'isinstance(e.cause, json.JSONDecodeError) and e.cause.pos == 0:' not in text.split('class TikTokUserIE')[1].split('class TikTokBaseListIE')[0]:
+if 'TikTok pagination stopped on page' not in text.split('class TikTokUserIE')[1].split('class TikTokBaseListIE')[0]:
     text = replace_once(text, old_user_entries, new_user_entries, 'TikTokUserIE._entries', 9)
 
 # 9. TikTokUserIE._real_extract: reuse cached secUid for watched profiles + UA-safe impersonation + 403 retry.
