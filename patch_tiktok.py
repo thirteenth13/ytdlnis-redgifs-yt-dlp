@@ -69,6 +69,33 @@ base_helpers = '''    _FALLBACK_APP_INFO = ['/musical_ly/35.1.3/2023501030/1233'
             return None
         return item
 
+    @classmethod
+    def _evict_cached_feed_item(cls, video_id):
+        vid = str_or_none(video_id)
+        if vid:
+            cls._FEED_ITEM_CACHE.pop(vid, None)
+
+    @staticmethod
+    def _is_tiktok_url_expired(url, now=None, margin=60):
+        if not url or not isinstance(url, str):
+            return True
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        except Exception:
+            return False
+        current = time.time() if now is None else now
+        for key, values in query.items():
+            if key.lower() not in ('x-expires', 'expire', 'expires'):
+                continue
+            for raw_val in values:
+                try:
+                    exp = int(raw_val)
+                except (TypeError, ValueError):
+                    continue
+                if exp > 0 and exp <= current + margin:
+                    return True
+        return False
+
     def _has_auth_cookies(self):
         cookie_names = set(self._get_cookies('https://www.tiktok.com/'))
         return bool(cookie_names & {'sessionid', 'sessionid_ss', 'sid_tt'})
@@ -354,7 +381,10 @@ new_web_formats_return = '''        if aweme_detail.get('_from_user_feed'):
             play_api_formats = []
             audio_formats = []
             for f in formats:
-                parsed_url = urllib.parse.urlparse(f['url'])
+                fmt_url = f.get('url') or ''
+                if self._is_tiktok_url_expired(fmt_url):
+                    continue
+                parsed_url = urllib.parse.urlparse(fmt_url)
                 if parsed_url.hostname == 'www.tiktok.com' and '/aweme/v1/play' in parsed_url.path:
                     f.setdefault('http_headers', {})['Referer'] = self._WEBPAGE_HOST
                     play_api_formats.append(f)
@@ -362,6 +392,8 @@ new_web_formats_return = '''        if aweme_detail.get('_from_user_feed'):
                     audio_formats.append(f)
             if play_api_formats:
                 return play_api_formats + audio_formats
+            if aweme_detail.get('_from_feed_cache'):
+                return []
 
         # Filter out broken formats, see https://github.com/yt-dlp/yt-dlp/issues/11034
         return [f for f in formats if urllib.parse.urlparse(f['url']).hostname != 'www.tiktok.com']
@@ -566,12 +598,25 @@ new_tiktok_real = '''    def _extract_aweme_app_with_retry(self, video_id, fallb
         if cached_item:
             try:
                 parsed = self._parse_aweme_video_web(
-                    {**cached_item, '_from_user_feed': True}, web_url, video_id)
-                if parsed and (parsed.get('formats') or parsed.get('entries')):
+                    {**cached_item, '_from_user_feed': True, '_from_feed_cache': True}, web_url, video_id)
+                cached_formats = parsed.get('formats') if isinstance(parsed, dict) else None
+                cached_entries = parsed.get('entries') if isinstance(parsed, dict) else None
+                has_playable_video = bool(
+                    cached_formats and any(f.get('vcodec') != 'none' for f in cached_formats))
+                has_fresh_slideshow = bool(
+                    cached_entries and not any(
+                        self._is_tiktok_url_expired((f or {}).get('url'))
+                        for e in cached_entries
+                        for f in (e.get('formats') or [])
+                    ))
+                if has_playable_video or has_fresh_slideshow:
                     self.write_debug(f'Using cached TikTok user-feed metadata for {video_id}')
                     return parsed
+                self.write_debug(f'Cached TikTok user-feed metadata expired or unplayable for {video_id}; evicting')
+                self._evict_cached_feed_item(video_id)
             except ExtractorError as cache_err:
                 self.write_debug(f'Cached TikTok user-feed metadata unusable for {video_id}: {cache_err}')
+                self._evict_cached_feed_item(video_id)
 
         web_error = None
         video_data, status = None, -1

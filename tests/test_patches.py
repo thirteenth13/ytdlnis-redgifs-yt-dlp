@@ -203,6 +203,98 @@ class TikTokPatchTests(unittest.TestCase):
         self.assertTrue(any('www.tiktok.com/aweme/v1/play' in u for u in urls), urls)
         self.assertFalse(any('webapp-prime.tiktok.com' in u for u in urls), urls)
 
+    def test_tiktok_cached_feed_item_with_expired_url_falls_back_to_live_extraction(self):
+        ydl = YoutubeDL({'quiet': True})
+        video_ie = TikTokIE(ydl)
+        expired_item = {
+            'id': '7723414585964809493',
+            'desc': 'Expired cached clip',
+            'createTime': 1700000500,
+            'author': {'uniqueId': 'marmelatka90', 'id': '12345', 'nickname': 'Marmelatka'},
+            'video': {
+                'id': 'v123457',
+                'bitrateInfo': [{
+                    'GearName': 'normal_1080_0',
+                    'Bitrate': 900000,
+                    'PlayAddr': {
+                        'UrlList': [
+                            'https://www.tiktok.com/aweme/v1/play/?faid=1988&video_id=v123457&x-expires=1000000000',
+                        ],
+                        'Width': 576,
+                        'Height': 1024,
+                    },
+                }],
+            },
+        }
+        video_ie._cache_feed_item(expired_item)
+        live_item = {
+            'id': '7723414585964809493',
+            'desc': 'Fresh live clip',
+            'author': {'uniqueId': 'marmelatka90', 'id': '12345', 'nickname': 'Marmelatka'},
+            'video': {
+                'id': 'v123457',
+                'playAddr': 'https://v16-webapp-prime.tiktok.com/video/tos/fresh.mp4',
+            },
+        }
+        video_ie._extract_web_data_and_status = mock.MagicMock(return_value=(live_item, 0))
+
+        res = video_ie._real_extract('https://www.tiktok.com/@marmelatka90/video/7723414585964809493')
+        video_ie._extract_web_data_and_status.assert_called_once()
+        self.assertEqual(res['title'], 'Fresh live clip')
+        self.assertNotIn('7723414585964809493', TikTokBaseIE._FEED_ITEM_CACHE)
+
+    def test_tiktok_cached_feed_item_without_aweme_play_url_falls_back_to_live_extraction(self):
+        ydl = YoutubeDL({'quiet': True})
+        video_ie = TikTokIE(ydl)
+        webapp_prime_only = {
+            'id': '7723414585964809494',
+            'desc': 'No aweme play url',
+            'createTime': 1700000500,
+            'author': {'uniqueId': 'marmelatka90', 'id': '12345', 'nickname': 'Marmelatka'},
+            'video': {
+                'id': 'v123458',
+                'playAddr': 'https://v16-webapp-prime.tiktok.com/video/tos/needs-ssr-token.mp4',
+            },
+        }
+        video_ie._cache_feed_item(webapp_prime_only)
+        live_item = {
+            'id': '7723414585964809494',
+            'desc': 'Fresh SSR clip',
+            'author': {'uniqueId': 'marmelatka90', 'id': '12345', 'nickname': 'Marmelatka'},
+            'video': {
+                'id': 'v123458',
+                'playAddr': 'https://v16-webapp-prime.tiktok.com/video/tos/fresh-with-token.mp4',
+            },
+        }
+        video_ie._extract_web_data_and_status = mock.MagicMock(return_value=(live_item, 0))
+
+        res = video_ie._real_extract('https://www.tiktok.com/@marmelatka90/video/7723414585964809494')
+        video_ie._extract_web_data_and_status.assert_called_once()
+        self.assertEqual(res['title'], 'Fresh SSR clip')
+
+    def test_tiktok_evict_cached_feed_item_forces_fresh_extraction(self):
+        ydl = YoutubeDL({'quiet': True})
+        video_ie = TikTokIE(ydl)
+        cached = {
+            'id': '7723414585964809495',
+            'desc': 'Cached clip',
+            'author': {'uniqueId': 'marmelatka90', 'id': '12345', 'nickname': 'Marmelatka'},
+            'video': {
+                'id': 'v123459',
+                'bitrateInfo': [{
+                    'PlayAddr': {
+                        'UrlList': ['https://www.tiktok.com/aweme/v1/play/?faid=1988&video_id=v123459'],
+                        'Width': 576,
+                        'Height': 1024,
+                    },
+                }],
+            },
+        }
+        video_ie._cache_feed_item(cached)
+        TikTokBaseIE._evict_cached_feed_item('7723414585964809495')
+        self.assertNotIn('7723414585964809495', TikTokBaseIE._FEED_ITEM_CACHE)
+
+
     def test_tiktok_matches_photo_urls(self):
         self.assertTrue(TikTokIE.suitable('https://www.tiktok.com/@user/video/7604865440145280263'))
         self.assertTrue(TikTokIE.suitable('https://www.tiktok.com/@user/photo/7604865440145280263'))
